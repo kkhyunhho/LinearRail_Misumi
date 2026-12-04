@@ -1,8 +1,8 @@
 # TODO
 
-- [ ] Install Npcap (WinPcap API-compatible Mode) and verify `pysoem.find_adapters()`
-- [ ] Connect to drive, check `info` output (statusword, unit config)
-- [ ] Confirm rail lead / stroke and convert user units to mm
-- [ ] Choose homing method matching the limit/home sensor wiring
-- [ ] Set software position limits (607Dh)
+- [x] Install Npcap (WinPcap API-compatible Mode) and verify `pysoem.find_adapters()`
+- [x] Connect to drive, check `info` output (statusword, unit config)
+- [x] Units: 1 unit = 1 um, CLI in mm (stroke 1560 mm)
+- [ ] Verify homing method 21 on hardware
+- [ ] Measure forward limit position from home and finalize SOFT_LIMIT_MAX_MM
 - [ ] First low-speed move test

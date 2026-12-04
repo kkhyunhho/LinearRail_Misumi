@@ -1,15 +1,49 @@
-"""Command line interface for controlling the E-RME linear rail."""
+"""Command line interface for controlling the E-RME linear rail.
+
+All positions are in millimetres relative to the home position. The home
+switch sits next to the reverse limit switch, so the usable range is
+positive from home.
+"""
 
 import argparse
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 
 from erme_drive import DriveError, ERMEDrive, list_adapters
 
-DEFAULT_VELOCITY = 10_000
-DEFAULT_ACCEL = 100_000
-DEFAULT_HOMING_METHOD = 35
-DEFAULT_HOMING_FAST = 5_000
-DEFAULT_HOMING_SLOW = 1_000
+# E-RBM12-M-1560: 1 um magnetic encoder, 1 user unit = 1 encoder count
+UNITS_PER_MM = 1000
+
+# Provisional: 1560 mm stroke minus margin until the forward limit position
+# is measured from home.
+SOFT_LIMIT_MIN_MM = 0.0
+SOFT_LIMIT_MAX_MM = 1500.0
+POSITION_WINDOW_MM = 0.02
+FOLLOWING_ERROR_MM = 10.0
+
+DEFAULT_VELOCITY_MM_S = 10.0
+DEFAULT_ACCEL_MM_S2 = 100.0
+
+HOMING_METHOD_HOME_SWITCH_NEGATIVE = 21
+DEFAULT_HOMING_FAST_MM_S = 10.0
+DEFAULT_HOMING_SLOW_MM_S = 2.0
+
+
+def _to_units(mm: float) -> int:
+    return round(mm * UNITS_PER_MM)
+
+
+def _to_mm(units: int) -> float:
+    return units / UNITS_PER_MM
+
+
+@contextmanager
+def _open(args: argparse.Namespace) -> Generator[ERMEDrive]:
+    with ERMEDrive(args.ifname, args.slave) as drive:
+        drive.set_position_window(_to_units(POSITION_WINDOW_MM))
+        drive.set_following_error_window(_to_units(FOLLOWING_ERROR_MM))
+        yield drive
 
 
 def _cmd_adapters(_args: argparse.Namespace) -> None:
@@ -18,34 +52,52 @@ def _cmd_adapters(_args: argparse.Namespace) -> None:
 
 
 def _cmd_info(args: argparse.Namespace) -> None:
-    with ERMEDrive(args.ifname, args.slave) as drive:
+    with _open(args) as drive:
         status = drive.status
-        print(f"statusword : 0x{status.statusword:04X}")
-        print(f"error code : 0x{status.error_code:04X}")
-        print(f"mode       : {status.mode}")
-        print(f"position   : {status.position}")
-        print(f"velocity   : {status.velocity}")
-        for key, value in drive.read_unit_config().items():
-            print(f"{key:<19}: {value}")
+        print(f"statusword    : 0x{status.statusword:04X}")
+        print(f"error code    : 0x{status.error_code:04X}")
+        print(f"mode          : {status.mode}")
+        print(f"position      : {_to_mm(status.position):.3f} mm")
+        print(f"velocity      : {_to_mm(status.velocity):.3f} mm/s")
+        print(f"reverse limit : {'ON' if status.negative_limit else 'off'}")
+        print(f"forward limit : {'ON' if status.positive_limit else 'off'}")
+        print(f"home switch   : {'ON' if status.home_switch else 'off'}")
 
 
 def _cmd_move(args: argparse.Namespace) -> None:
-    with ERMEDrive(args.ifname, args.slave) as drive:
-        drive.set_profile(args.velocity, args.accel, args.accel)
+    with _open(args) as drive:
+        target_mm = args.position
+        if args.relative:
+            target_mm += _to_mm(drive.status.position)
+        if not SOFT_LIMIT_MIN_MM <= target_mm <= SOFT_LIMIT_MAX_MM:
+            raise DriveError(
+                f"Target {target_mm:.3f} mm is outside the software limits "
+                f"[{SOFT_LIMIT_MIN_MM}, {SOFT_LIMIT_MAX_MM}] mm"
+            )
+        drive.set_software_limits(
+            _to_units(SOFT_LIMIT_MIN_MM), _to_units(SOFT_LIMIT_MAX_MM)
+        )
+        accel = _to_units(args.accel)
+        drive.set_profile(_to_units(args.velocity), accel, accel)
         drive.enable()
-        drive.move_to(args.position, relative=args.relative)
-        print(f"Reached position {drive.status.position}")
+        drive.move_to(_to_units(target_mm))
+        print(f"Reached {_to_mm(drive.status.position):.3f} mm")
 
 
 def _cmd_home(args: argparse.Namespace) -> None:
-    with ERMEDrive(args.ifname, args.slave) as drive:
+    with _open(args) as drive:
         drive.enable()
-        drive.home(args.method, args.fast, args.slow, args.accel)
-        print(f"Homing done, position {drive.status.position}")
+        drive.home(
+            args.method,
+            _to_units(args.fast),
+            _to_units(args.slow),
+            _to_units(args.accel),
+        )
+        print(f"Homing done at {_to_mm(drive.status.position):.3f} mm")
 
 
 def _cmd_reset(args: argparse.Namespace) -> None:
-    with ERMEDrive(args.ifname, args.slave) as drive:
+    with _open(args) as drive:
         drive.fault_reset()
         print("Fault cleared")
 
@@ -62,24 +114,36 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("ifname", help="adapter name from 'adapters'")
         p.add_argument("--slave", type=int, default=0, help="bus position")
 
-    info = sub.add_parser("info", help="read drive status and units")
+    info = sub.add_parser("info", help="read drive status and sensors")
     add_common(info)
     info.set_defaults(func=_cmd_info)
 
-    move = sub.add_parser("move", help="move in Profile Position mode")
+    move = sub.add_parser("move", help="move to a position in mm")
     add_common(move)
-    move.add_argument("position", type=int, help="target in user units")
+    move.add_argument("position", type=float, help="target in mm")
     move.add_argument("--relative", action="store_true")
-    move.add_argument("--velocity", type=int, default=DEFAULT_VELOCITY)
-    move.add_argument("--accel", type=int, default=DEFAULT_ACCEL)
+    move.add_argument(
+        "--velocity", type=float, default=DEFAULT_VELOCITY_MM_S, help="mm/s"
+    )
+    move.add_argument(
+        "--accel", type=float, default=DEFAULT_ACCEL_MM_S2, help="mm/s^2"
+    )
     move.set_defaults(func=_cmd_move)
 
-    home = sub.add_parser("home", help="run homing")
+    home = sub.add_parser("home", help="run homing on the home switch")
     add_common(home)
-    home.add_argument("--method", type=int, default=DEFAULT_HOMING_METHOD)
-    home.add_argument("--fast", type=int, default=DEFAULT_HOMING_FAST)
-    home.add_argument("--slow", type=int, default=DEFAULT_HOMING_SLOW)
-    home.add_argument("--accel", type=int, default=DEFAULT_ACCEL)
+    home.add_argument(
+        "--method", type=int, default=HOMING_METHOD_HOME_SWITCH_NEGATIVE
+    )
+    home.add_argument(
+        "--fast", type=float, default=DEFAULT_HOMING_FAST_MM_S, help="mm/s"
+    )
+    home.add_argument(
+        "--slow", type=float, default=DEFAULT_HOMING_SLOW_MM_S, help="mm/s"
+    )
+    home.add_argument(
+        "--accel", type=float, default=DEFAULT_ACCEL_MM_S2, help="mm/s^2"
+    )
     home.set_defaults(func=_cmd_home)
 
     reset = sub.add_parser("reset", help="clear drive fault")

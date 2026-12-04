@@ -24,8 +24,12 @@ IDX_MODE = 0x6060
 IDX_MODE_DISPLAY = 0x6061
 IDX_POSITION_ACTUAL = 0x6064
 IDX_VELOCITY_ACTUAL = 0x606C
+IDX_FOLLOWING_ERROR_WINDOW = 0x6065
+IDX_POSITION_WINDOW = 0x6067
 IDX_TARGET_POSITION = 0x607A
 IDX_HOME_OFFSET = 0x607C
+IDX_SOFTWARE_LIMIT = 0x607D
+IDX_DIGITAL_INPUTS = 0x60FD
 IDX_PROFILE_VELOCITY = 0x6081
 IDX_PROFILE_ACCEL = 0x6083
 IDX_PROFILE_DECEL = 0x6084
@@ -66,6 +70,10 @@ SW_BIT_HOMING_ATTAINED = 1 << 12
 SW_BIT_FOLLOWING_ERROR = 1 << 13
 SW_BIT_HOMING_ERROR = 1 << 13
 
+DI_BIT_NEGATIVE_LIMIT = 1 << 0
+DI_BIT_POSITIVE_LIMIT = 1 << 1
+DI_BIT_HOME_SWITCH = 1 << 2
+
 # RxPDO layout: controlword (u16), target position (i32), mode (i8)
 RXPDO_ENTRIES = (
     (IDX_CONTROLWORD, 0, 16),
@@ -74,15 +82,17 @@ RXPDO_ENTRIES = (
 )
 RXPDO_FORMAT = "<HiB"
 
-# TxPDO layout: error code, statusword, mode display, position, velocity
+# TxPDO layout: error code, statusword, mode display, position, velocity,
+# digital inputs
 TXPDO_ENTRIES = (
     (IDX_ERROR_CODE, 0, 16),
     (IDX_STATUSWORD, 0, 16),
     (IDX_MODE_DISPLAY, 0, 8),
     (IDX_POSITION_ACTUAL, 0, 32),
     (IDX_VELOCITY_ACTUAL, 0, 32),
+    (IDX_DIGITAL_INPUTS, 0, 32),
 )
-TXPDO_FORMAT = "<HHbii"
+TXPDO_FORMAT = "<HHbiiI"
 
 
 class DriveError(RuntimeError):
@@ -99,6 +109,7 @@ class DriveStatus:
         mode: Active operation mode (6061h).
         position: Actual position in user units (6064h).
         velocity: Actual velocity in user units/s (606Ch).
+        digital_inputs: Digital input bits (60FDh).
     """
 
     error_code: int = 0
@@ -106,6 +117,22 @@ class DriveStatus:
     mode: int = 0
     position: int = 0
     velocity: int = 0
+    digital_inputs: int = 0
+
+    @property
+    def negative_limit(self) -> bool:
+        """Whether the reverse limit switch (NOT) is active."""
+        return bool(self.digital_inputs & DI_BIT_NEGATIVE_LIMIT)
+
+    @property
+    def positive_limit(self) -> bool:
+        """Whether the forward limit switch (POT) is active."""
+        return bool(self.digital_inputs & DI_BIT_POSITIVE_LIMIT)
+
+    @property
+    def home_switch(self) -> bool:
+        """Whether the home switch is active."""
+        return bool(self.digital_inputs & DI_BIT_HOME_SWITCH)
 
     @property
     def is_fault(self) -> bool:
@@ -388,6 +415,40 @@ class ERMEDrive:
         with self._lock:
             self._target_position = self._status.position
         self._set_mode(MODE_PROFILE_POSITION)
+
+    def set_software_limits(self, minimum: int, maximum: int) -> None:
+        """Sets the software position limits (607Dh).
+
+        Must be called before the drive is enabled.
+
+        Args:
+            minimum: Negative-side limit in user units.
+            maximum: Positive-side limit in user units.
+
+        Raises:
+            ValueError: If ``minimum`` is not less than ``maximum``.
+        """
+        if minimum >= maximum:
+            raise ValueError("minimum must be less than maximum")
+        slave = self._require_slave()
+        slave.sdo_write(IDX_SOFTWARE_LIMIT, 1, struct.pack("<i", minimum))
+        slave.sdo_write(IDX_SOFTWARE_LIMIT, 2, struct.pack("<i", maximum))
+
+    def set_position_window(self, window: int) -> None:
+        """Sets the target-reached position window (6067h).
+
+        Args:
+            window: Window in user units.
+        """
+        self._write_u32(IDX_POSITION_WINDOW, window)
+
+    def set_following_error_window(self, window: int) -> None:
+        """Sets the following error window (6065h).
+
+        Args:
+            window: Window in user units.
+        """
+        self._write_u32(IDX_FOLLOWING_ERROR_WINDOW, window)
 
     def read_unit_config(self) -> dict[str, int]:
         """Reads the encoder resolution, gear ratio and feed constant.
