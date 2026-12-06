@@ -29,8 +29,12 @@ override them with `--ifname` / `--slave`.
 - Sensors on CN1: DI2 POT (N.C), DI3 NOT (N.C), DI4 HOME (N.O). Home switch is next to the reverse limit.
 - Encoder is incremental: home again after every drive power cycle. Move targets
   are checked on the PC side (0 to 1535.536 mm; forward limit switch measured at 1540.536 mm from home), which is only meaningful after homing.
-- The drive's own software limit (607Dh) is reset to the full range on every connect; range
-  checks are done on the PC side. Hardware limits (POT/NOT) stay active.
+- The drive's own software limit (607Dh) is kept at the full range; range checks are done on
+  the PC side. Hardware limits (POT/NOT) stay active.
+- Power-cycle detection: 607Dh is not saved by the drive and returns to INT32_MAX at power-on.
+  After a successful homing its upper value is set to INT32_MAX - 1 as a "homed" marker;
+  `move` refuses to run without it (`--no-limit` skips the check). `info` shows `homed`.
+- All speed options are capped at 100 mm/s.
 - A new set-point (6040h bit 4) sent while the drive is still moving is acknowledged but
   ignored. Right after servo-on the motor settles by ~20 um, which clears "target reached"
   with the 0.02 mm window, so moves wait for 6041h bit 10 before sending a new set-point.

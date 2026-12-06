@@ -28,14 +28,11 @@ FORWARD_LIMIT_MARGIN_MM = 5.0
 SOFT_LIMIT_MIN_MM = 0.0
 SOFT_LIMIT_MAX_MM = FORWARD_LIMIT_SWITCH_MM - FORWARD_LIMIT_MARGIN_MM
 
-# The drive's own software limit (607Dh) is untested, so it is always reset to
-# the full range. Values persist in drive RAM until power off.
-INT32_MIN = -(2**31)
-INT32_MAX = 2**31 - 1
-DRIVE_LIMITS_DISABLED = (INT32_MIN, INT32_MAX)
 POSITION_WINDOW_MM = 0.02
 FOLLOWING_ERROR_MM = 10.0
 
+# Safety cap for every speed option (catalog maximum is 2000 mm/s).
+MAX_VELOCITY_MM_S = 100.0
 DEFAULT_VELOCITY_MM_S = 10.0
 DEFAULT_ACCEL_MM_S2 = 100.0
 MOVE_TIMEOUT_MARGIN_S = 5.0
@@ -55,6 +52,15 @@ def _to_units(mm: float) -> int:
 
 def _to_mm(units: int) -> float:
     return units / UNITS_PER_MM
+
+
+def _velocity(text: str) -> float:
+    value = float(text)
+    if not 0 < value <= MAX_VELOCITY_MM_S:
+        raise argparse.ArgumentTypeError(
+            f"must be in (0, {MAX_VELOCITY_MM_S}] mm/s"
+        )
+    return value
 
 
 def _load_ethercat_config() -> tuple[str, int]:
@@ -79,9 +85,7 @@ def _open(args: argparse.Namespace) -> Generator[ERMEDrive]:
         config_ifname, config_slave = _load_ethercat_config()
         ifname = ifname if ifname is not None else config_ifname
         slave = slave if slave is not None else config_slave
-    with ERMEDrive(
-        ifname, slave, software_limits=DRIVE_LIMITS_DISABLED
-    ) as drive:
+    with ERMEDrive(ifname, slave) as drive:
         drive.set_position_window(_to_units(POSITION_WINDOW_MM))
         drive.set_following_error_window(_to_units(FOLLOWING_ERROR_MM))
         yield drive
@@ -98,6 +102,7 @@ def _cmd_info(args: argparse.Namespace) -> None:
         print(f"statusword    : 0x{status.statusword:04X}")
         print(f"error code    : 0x{status.error_code:04X}")
         print(f"mode          : {status.mode}")
+        print(f"homed         : {'yes' if drive.is_homed else 'NO'}")
         print(f"position      : {_to_mm(status.position):.3f} mm")
         print(f"velocity      : {_to_mm(status.velocity):.3f} mm/s")
         print(f"reverse limit : {'ON' if status.negative_limit else 'off'}")
@@ -134,6 +139,11 @@ def _move(
 
 def _cmd_move(args: argparse.Namespace) -> None:
     with _open(args) as drive:
+        if not drive.is_homed and not args.no_limit:
+            raise DriveError(
+                "Not homed since the drive was powered on; run 'home' first "
+                "(or pass --no-limit to move without position checks)"
+            )
         target_mm = args.position
         if args.relative:
             target_mm += _to_mm(drive.status.position)
@@ -203,10 +213,13 @@ def _build_parser() -> argparse.ArgumentParser:
     move.add_argument(
         "--no-limit",
         action="store_true",
-        help="skip the PC-side range check (hardware limits stay active)",
+        help="skip the homed and range checks (hardware limits stay active)",
     )
     move.add_argument(
-        "--velocity", type=float, default=DEFAULT_VELOCITY_MM_S, help="mm/s"
+        "--velocity",
+        type=_velocity,
+        default=DEFAULT_VELOCITY_MM_S,
+        help=f"mm/s, max {MAX_VELOCITY_MM_S}",
     )
     move.add_argument(
         "--accel", type=float, default=DEFAULT_ACCEL_MM_S2, help="mm/s^2"
@@ -219,10 +232,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--method", type=int, default=HOMING_METHOD_HOME_SWITCH_NEGATIVE
     )
     home.add_argument(
-        "--fast", type=float, default=DEFAULT_HOMING_FAST_MM_S, help="mm/s"
+        "--fast",
+        type=_velocity,
+        default=DEFAULT_HOMING_FAST_MM_S,
+        help=f"mm/s, max {MAX_VELOCITY_MM_S}",
     )
     home.add_argument(
-        "--slow", type=float, default=DEFAULT_HOMING_SLOW_MM_S, help="mm/s"
+        "--slow",
+        type=_velocity,
+        default=DEFAULT_HOMING_SLOW_MM_S,
+        help=f"mm/s, max {MAX_VELOCITY_MM_S}",
     )
     home.add_argument(
         "--accel", type=float, default=DEFAULT_ACCEL_MM_S2, help="mm/s^2"

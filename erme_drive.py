@@ -51,6 +51,12 @@ MODE_HOMING = 6
 HOMING_METHODS_WITHOUT_MOTION = (35, 37)
 HOMING_START_TIMEOUT_S = 1.0
 
+INT32_SIZE = 4
+INT32_MIN = -(2**31)
+INT32_MAX = 2**31 - 1
+# 607Dh:02 resets to INT32_MAX at power-on; this value marks "homed".
+LIMIT_HOMED_MARKER = INT32_MAX - 1
+
 CW_SHUTDOWN = 0x0006
 CW_SWITCH_ON = 0x0007
 CW_ENABLE_OPERATION = 0x000F
@@ -172,28 +178,17 @@ class ERMEDrive:
     Args:
         ifname: Network adapter name (see :func:`list_adapters`).
         slave_position: Position of the drive on the EtherCAT bus.
-        software_limits: Optional ``(minimum, maximum)`` position limits
-            in user units (607Dh). The drive only accepts them in PRE_OP,
-            so they are written during connect. With an incremental
-            encoder they take effect after homing.
 
-    Raises:
-        ValueError: If ``software_limits`` minimum is not below maximum.
+    The drive's software limit (607Dh) is kept at the full range. Its upper
+    value doubles as a "homed" marker: it is not saved by the drive, so it
+    returns to the default after a power cycle, which also loses the home
+    position of the incremental encoder.
     """
 
-    def __init__(
-        self,
-        ifname: str,
-        slave_position: int = 0,
-        software_limits: tuple[int, int] | None = None,
-    ) -> None:
-        if software_limits is not None and (
-            software_limits[0] >= software_limits[1]
-        ):
-            raise ValueError("software limit minimum must be below maximum")
+    def __init__(self, ifname: str, slave_position: int = 0) -> None:
         self._ifname = ifname
         self._slave_position = slave_position
-        self._software_limits = software_limits
+        self._homed = False
         self._master = pysoem.Master()
         self._slave: pysoem.CdefSlave | None = None
         self._lock = threading.Lock()
@@ -216,6 +211,11 @@ class ERMEDrive:
         """The latest cyclic input data."""
         with self._lock:
             return DriveStatus(**vars(self._status))
+
+    @property
+    def is_homed(self) -> bool:
+        """Whether homing succeeded since the drive was last powered on."""
+        return self._homed
 
     def connect(self) -> None:
         """Opens the adapter, maps PDOs and brings the bus to OP state.
@@ -429,6 +429,7 @@ class ERMEDrive:
         """
         self._require_enabled()
         slave = self._require_slave()
+        self._write_homed_marker(slave, homed=False)
         slave.sdo_write(IDX_HOMING_METHOD, 0, struct.pack("<b", method))
         self._write_u32(IDX_HOMING_SPEEDS, fast_speed, subindex=1)
         self._write_u32(IDX_HOMING_SPEEDS, slow_speed, subindex=2)
@@ -460,6 +461,7 @@ class ERMEDrive:
             self._wait(homed, timeout, "homing attained")
         finally:
             self._set_controlword(CW_ENABLE_OPERATION)
+        self._write_homed_marker(slave, homed=True)
         with self._lock:
             self._target_position = self._status.position
         self._set_mode(MODE_PROFILE_POSITION)
@@ -500,10 +502,16 @@ class ERMEDrive:
         self._write_pdo_map(slave, IDX_TXPDO1_MAP, TXPDO_ENTRIES)
         self._write_pdo_assign(slave, IDX_RXPDO_ASSIGN, IDX_RXPDO1_MAP)
         self._write_pdo_assign(slave, IDX_TXPDO_ASSIGN, IDX_TXPDO1_MAP)
-        if self._software_limits is not None:
-            minimum, maximum = self._software_limits
-            slave.sdo_write(IDX_SOFTWARE_LIMIT, 1, struct.pack("<i", minimum))
-            slave.sdo_write(IDX_SOFTWARE_LIMIT, 2, struct.pack("<i", maximum))
+        upper = struct.unpack(
+            "<i", slave.sdo_read(IDX_SOFTWARE_LIMIT, 2)[:INT32_SIZE]
+        )[0]
+        slave.sdo_write(IDX_SOFTWARE_LIMIT, 1, struct.pack("<i", INT32_MIN))
+        self._write_homed_marker(slave, homed=upper == LIMIT_HOMED_MARKER)
+
+    def _write_homed_marker(self, slave: pysoem.CdefSlave, homed: bool) -> None:
+        upper = LIMIT_HOMED_MARKER if homed else INT32_MAX
+        slave.sdo_write(IDX_SOFTWARE_LIMIT, 2, struct.pack("<i", upper))
+        self._homed = homed
 
     @staticmethod
     def _write_pdo_map(
