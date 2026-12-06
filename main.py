@@ -113,8 +113,10 @@ def _move(
     target_mm: float,
     velocity_mm_s: float,
     accel_mm_s2: float,
+    check_limits: bool = True,
 ) -> None:
-    if not SOFT_LIMIT_MIN_MM <= target_mm <= SOFT_LIMIT_MAX_MM:
+    in_range = SOFT_LIMIT_MIN_MM <= target_mm <= SOFT_LIMIT_MAX_MM
+    if check_limits and not in_range:
         raise DriveError(
             f"Target {target_mm:.3f} mm is outside the software limits "
             f"[{SOFT_LIMIT_MIN_MM}, {SOFT_LIMIT_MAX_MM}] mm"
@@ -132,7 +134,13 @@ def _cmd_move(args: argparse.Namespace) -> None:
         if args.relative:
             target_mm += _to_mm(drive.status.position)
         drive.enable()
-        _move(drive, target_mm, args.velocity, args.accel)
+        _move(
+            drive,
+            target_mm,
+            args.velocity,
+            args.accel,
+            check_limits=not args.no_limit,
+        )
         print(f"Reached {_to_mm(drive.status.position):.3f} mm")
 
 
@@ -182,6 +190,11 @@ def _build_parser() -> argparse.ArgumentParser:
     add_common(move)
     move.add_argument("position", type=float, help="target in mm")
     move.add_argument("--relative", action="store_true")
+    move.add_argument(
+        "--no-limit",
+        action="store_true",
+        help="skip the PC-side range check (hardware limits stay active)",
+    )
     move.add_argument(
         "--velocity", type=float, default=DEFAULT_VELOCITY_MM_S, help="mm/s"
     )
