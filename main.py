@@ -36,10 +36,13 @@ FOLLOWING_ERROR_MM = 10.0
 
 DEFAULT_VELOCITY_MM_S = 10.0
 DEFAULT_ACCEL_MM_S2 = 100.0
+MOVE_TIMEOUT_MARGIN_S = 5.0
 
 HOMING_METHOD_HOME_SWITCH_NEGATIVE = 21
 DEFAULT_HOMING_FAST_MM_S = 10.0
 DEFAULT_HOMING_SLOW_MM_S = 2.0
+# Home is the home switch edge; park slightly away so the sensor stays off.
+DEFAULT_HOME_PARK_MM = 1.0
 
 
 def _to_units(mm: float) -> int:
@@ -98,20 +101,38 @@ def _cmd_info(args: argparse.Namespace) -> None:
         print(f"home switch   : {'ON' if status.home_switch else 'off'}")
 
 
+def _move_timeout_s(
+    distance_mm: float, velocity_mm_s: float, accel_mm_s2: float
+) -> float:
+    ramp_s = 2 * velocity_mm_s / accel_mm_s2
+    return abs(distance_mm) / velocity_mm_s + ramp_s + MOVE_TIMEOUT_MARGIN_S
+
+
+def _move(
+    drive: ERMEDrive,
+    target_mm: float,
+    velocity_mm_s: float,
+    accel_mm_s2: float,
+) -> None:
+    if not SOFT_LIMIT_MIN_MM <= target_mm <= SOFT_LIMIT_MAX_MM:
+        raise DriveError(
+            f"Target {target_mm:.3f} mm is outside the software limits "
+            f"[{SOFT_LIMIT_MIN_MM}, {SOFT_LIMIT_MAX_MM}] mm"
+        )
+    accel = _to_units(accel_mm_s2)
+    drive.set_profile(_to_units(velocity_mm_s), accel, accel)
+    distance_mm = target_mm - _to_mm(drive.status.position)
+    timeout = _move_timeout_s(distance_mm, velocity_mm_s, accel_mm_s2)
+    drive.move_to(_to_units(target_mm), timeout=timeout)
+
+
 def _cmd_move(args: argparse.Namespace) -> None:
     with _open(args) as drive:
         target_mm = args.position
         if args.relative:
             target_mm += _to_mm(drive.status.position)
-        if not SOFT_LIMIT_MIN_MM <= target_mm <= SOFT_LIMIT_MAX_MM:
-            raise DriveError(
-                f"Target {target_mm:.3f} mm is outside the software limits "
-                f"[{SOFT_LIMIT_MIN_MM}, {SOFT_LIMIT_MAX_MM}] mm"
-            )
-        accel = _to_units(args.accel)
-        drive.set_profile(_to_units(args.velocity), accel, accel)
         drive.enable()
-        drive.move_to(_to_units(target_mm))
+        _move(drive, target_mm, args.velocity, args.accel)
         print(f"Reached {_to_mm(drive.status.position):.3f} mm")
 
 
@@ -125,6 +146,9 @@ def _cmd_home(args: argparse.Namespace) -> None:
             _to_units(args.accel),
         )
         print(f"Homing done at {_to_mm(drive.status.position):.3f} mm")
+        if args.park > 0:
+            _move(drive, args.park, args.fast, args.accel)
+            print(f"Parked at {_to_mm(drive.status.position):.3f} mm")
 
 
 def _cmd_reset(args: argparse.Namespace) -> None:
@@ -179,6 +203,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     home.add_argument(
         "--accel", type=float, default=DEFAULT_ACCEL_MM_S2, help="mm/s^2"
+    )
+    home.add_argument(
+        "--park",
+        type=float,
+        default=DEFAULT_HOME_PARK_MM,
+        help="move here after homing in mm (0 to stay at home)",
     )
     home.set_defaults(func=_cmd_home)
 
