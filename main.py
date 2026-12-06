@@ -21,10 +21,13 @@ CONFIG_PATH = Path(__file__).with_name("config.yaml")
 # E-RBM12-M-1560: 1 um magnetic encoder, 1 user unit = 1 encoder count
 UNITS_PER_MM = 1000
 
-# Provisional: 1560 mm stroke minus margin until the forward limit position
-# is measured from home.
+# Move targets are checked on the PC side. Provisional: 1560 mm stroke minus
+# margin until the forward limit position is measured from home.
 SOFT_LIMIT_MIN_MM = 0.0
 SOFT_LIMIT_MAX_MM = 1500.0
+
+# The drive's own software limit (607Dh) rejected in-range targets, so it is
+# always reset to the full range. Values persist in drive RAM until power off.
 INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
 DRIVE_LIMITS_DISABLED = (INT32_MIN, INT32_MAX)
@@ -69,11 +72,9 @@ def _open(args: argparse.Namespace) -> Generator[ERMEDrive]:
         config_ifname, config_slave = _load_ethercat_config()
         ifname = ifname if ifname is not None else config_ifname
         slave = slave if slave is not None else config_slave
-    if getattr(args, "no_soft_limit", False):
-        limits = DRIVE_LIMITS_DISABLED
-    else:
-        limits = (_to_units(SOFT_LIMIT_MIN_MM), _to_units(SOFT_LIMIT_MAX_MM))
-    with ERMEDrive(ifname, slave, software_limits=limits) as drive:
+    with ERMEDrive(
+        ifname, slave, software_limits=DRIVE_LIMITS_DISABLED
+    ) as drive:
         drive.set_position_window(_to_units(POSITION_WINDOW_MM))
         drive.set_following_error_window(_to_units(FOLLOWING_ERROR_MM))
         yield drive
@@ -157,11 +158,6 @@ def _build_parser() -> argparse.ArgumentParser:
     add_common(move)
     move.add_argument("position", type=float, help="target in mm")
     move.add_argument("--relative", action="store_true")
-    move.add_argument(
-        "--no-soft-limit",
-        action="store_true",
-        help="reset drive limits (607Dh) to full range; PC check stays",
-    )
     move.add_argument(
         "--velocity", type=float, default=DEFAULT_VELOCITY_MM_S, help="mm/s"
     )

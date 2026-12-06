@@ -27,6 +27,8 @@ override them with `--ifname` / `--slave`.
 - Actuator E-RBM12-M-1560 (1560 mm stroke, 1 um encoder). P00.08 = 20000 = encoder resolution,
   so 1 user unit = 1 um; the CLI works in mm.
 - Sensors on CN1: DI2 POT (N.C), DI3 NOT (N.C), DI4 HOME (N.O). Home switch is next to the reverse limit.
-- Encoder is incremental: home again after every drive power cycle; software limits
-  (0 to 1500 mm, provisional) are only meaningful after homing.
+- Encoder is incremental: home again after every drive power cycle. Move targets
+  are checked on the PC side (0 to 1500 mm, provisional), which is only meaningful after homing.
+- The drive's own software limit (607Dh) rejected in-range targets (it kept the old target),
+  so it is reset to the full range on every connect. Hardware limits (POT/NOT) stay active.
 - Reference manual: `E-RME.pdf` (chapter 5 CiA 402, chapter 6 EtherCAT).
