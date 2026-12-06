@@ -7,6 +7,7 @@ positive from home.
 
 import argparse
 import logging
+import math
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -21,10 +22,11 @@ CONFIG_PATH = Path(__file__).with_name("config.yaml")
 # E-RBM12-M-1560: 1 um magnetic encoder, 1 user unit = 1 encoder count
 UNITS_PER_MM = 1000
 
-# Move targets are checked on the PC side. Provisional: 1560 mm stroke minus
-# margin until the forward limit position is measured from home.
+# Move targets are checked on the PC side. The upper bound is disabled while
+# the forward limit position is being measured; the POT switch still stops
+# the axis. Set it to the measured position minus a margin afterwards.
 SOFT_LIMIT_MIN_MM = 0.0
-SOFT_LIMIT_MAX_MM = 1500.0
+SOFT_LIMIT_MAX_MM = math.inf
 
 # The drive's own software limit (607Dh) is untested, so it is always reset to
 # the full range. Values persist in drive RAM until power off.

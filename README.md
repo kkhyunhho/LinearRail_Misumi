@@ -28,7 +28,7 @@ override them with `--ifname` / `--slave`.
   so 1 user unit = 1 um; the CLI works in mm.
 - Sensors on CN1: DI2 POT (N.C), DI3 NOT (N.C), DI4 HOME (N.O). Home switch is next to the reverse limit.
 - Encoder is incremental: home again after every drive power cycle. Move targets
-  are checked on the PC side (0 to 1500 mm, provisional), which is only meaningful after homing.
+  are checked on the PC side (lower bound 0 mm; upper bound disabled until the forward limit is measured), which is only meaningful after homing.
 - The drive's own software limit (607Dh) is reset to the full range on every connect; range
   checks are done on the PC side. Hardware limits (POT/NOT) stay active.
 - A new set-point (6040h bit 4) sent while the drive is still moving is acknowledged but
