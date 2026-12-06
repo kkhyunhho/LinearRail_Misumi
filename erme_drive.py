@@ -357,8 +357,15 @@ class ERMEDrive:
             DEFAULT_TIMEOUT_S,
             "set-point acknowledge cleared",
         )
-        # The drive latches 607Ah from an earlier frame than the bit 4 edge,
-        # so the new target must be on the bus for a few cycles first.
+        # A set-point sent while a motion is still running (e.g. the servo
+        # settling right after enable) is acknowledged but ignored by the
+        # drive, so wait until it reports the previous target reached.
+        self._wait(
+            lambda s: bool(s.statusword & SW_BIT_TARGET_REACHED),
+            DEFAULT_TIMEOUT_S,
+            "drive idle before new set-point",
+        )
+        # Precaution: put the target on the bus before the bit 4 edge.
         with self._lock:
             self._target_position = position
         time.sleep(CYCLE_TIME_S * SETPOINT_SETTLE_CYCLES)

@@ -31,6 +31,7 @@ override them with `--ifname` / `--slave`.
   are checked on the PC side (0 to 1500 mm, provisional), which is only meaningful after homing.
 - The drive's own software limit (607Dh) is reset to the full range on every connect; range
   checks are done on the PC side. Hardware limits (POT/NOT) stay active.
-- The drive latches the target (607Ah) from a frame before the new-setpoint edge (6040h bit 4),
-  so the target is sent a few cycles before bit 4 is raised.
+- A new set-point (6040h bit 4) sent while the drive is still moving is acknowledged but
+  ignored. Right after servo-on the motor settles by ~20 um, which clears "target reached"
+  with the 0.02 mm window, so moves wait for 6041h bit 10 before sending a new set-point.
 - Reference manual: `E-RME.pdf` (chapter 5 CiA 402, chapter 6 EtherCAT).
