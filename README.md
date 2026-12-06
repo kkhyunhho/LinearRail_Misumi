@@ -32,7 +32,8 @@ override them with `--ifname` / `--slave`.
 - The drive's own software limit (607Dh) is kept at the full range; range checks are done on
   the PC side. Hardware limits (POT/NOT) stay active.
 - Power-cycle detection: 607Dh is not saved by the drive and returns to INT32_MAX at power-on.
-  After a successful homing its upper value is set to INT32_MAX - 1 as a "homed" marker;
+  After a successful homing its upper value is set to INT32_MAX - 1 as a "homed" marker
+  (written only while the servo is off: the drive rejects 607Dh writes when enabled);
   `move` refuses to run without it (`--no-limit` skips the check). `info` shows `homed`.
 - All speed options are capped at 100 mm/s.
 - A new set-point (6040h bit 4) sent while the drive is still moving is acknowledged but

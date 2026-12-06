@@ -160,6 +160,7 @@ def _cmd_move(args: argparse.Namespace) -> None:
 
 def _cmd_home(args: argparse.Namespace) -> None:
     with _open(args) as drive:
+        drive.invalidate_home()
         drive.enable()
         # Worst case: the whole stroke at the fast speed, then the slow search.
         timeout = (

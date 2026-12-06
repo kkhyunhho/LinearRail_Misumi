@@ -189,6 +189,7 @@ class ERMEDrive:
         self._ifname = ifname
         self._slave_position = slave_position
         self._homed = False
+        self._marker_homed = False
         self._master = pysoem.Master()
         self._slave: pysoem.CdefSlave | None = None
         self._lock = threading.Lock()
@@ -265,7 +266,11 @@ class ERMEDrive:
         if self._thread is not None:
             with self._lock:
                 self._controlword = CW_DISABLE_VOLTAGE
-            time.sleep(CYCLE_TIME_S * 10)
+            try:
+                self._wait_servo_off()
+                self._sync_homed_marker()
+            except (DriveError, pysoem.SdoError) as exc:
+                logger.warning("Could not store the homed marker: %s", exc)
             self._stop_event.set()
             self._thread.join()
             self._thread = None
@@ -300,8 +305,25 @@ class ERMEDrive:
             )
 
     def disable(self) -> None:
-        """Turns the servo off (Disable Voltage)."""
+        """Turns the servo off (Disable Voltage) and stores the homed marker.
+
+        Raises:
+            DriveError: If the servo does not turn off.
+        """
         self._set_controlword(CW_DISABLE_VOLTAGE)
+        self._wait_servo_off()
+        self._sync_homed_marker()
+
+    def invalidate_home(self) -> None:
+        """Marks the home position as lost. Call it before enabling to home.
+
+        Raises:
+            DriveError: If the servo is enabled.
+        """
+        if self.status.is_enabled:
+            raise DriveError("Turn the servo off before invalidating home")
+        self._homed = False
+        self._sync_homed_marker()
 
     def fault_reset(self, timeout: float = DEFAULT_TIMEOUT_S) -> None:
         """Clears a drive fault with a rising edge on controlword bit 7.
@@ -427,9 +449,11 @@ class ERMEDrive:
         Raises:
             DriveError: If the drive is not enabled or homing fails.
         """
+        if self._marker_homed:
+            raise DriveError("Call invalidate_home() before enable() to home")
         self._require_enabled()
         slave = self._require_slave()
-        self._write_homed_marker(slave, homed=False)
+        self._homed = False
         slave.sdo_write(IDX_HOMING_METHOD, 0, struct.pack("<b", method))
         self._write_u32(IDX_HOMING_SPEEDS, fast_speed, subindex=1)
         self._write_u32(IDX_HOMING_SPEEDS, slow_speed, subindex=2)
@@ -461,7 +485,8 @@ class ERMEDrive:
             self._wait(homed, timeout, "homing attained")
         finally:
             self._set_controlword(CW_ENABLE_OPERATION)
-        self._write_homed_marker(slave, homed=True)
+        # Stored in the drive when the servo turns off (disable/close).
+        self._homed = True
         with self._lock:
             self._target_position = self._status.position
         self._set_mode(MODE_PROFILE_POSITION)
@@ -506,12 +531,26 @@ class ERMEDrive:
             "<i", slave.sdo_read(IDX_SOFTWARE_LIMIT, 2)[:INT32_SIZE]
         )[0]
         slave.sdo_write(IDX_SOFTWARE_LIMIT, 1, struct.pack("<i", INT32_MIN))
-        self._write_homed_marker(slave, homed=upper == LIMIT_HOMED_MARKER)
+        self._homed = upper == LIMIT_HOMED_MARKER
+        self._write_homed_marker(slave, self._homed)
 
     def _write_homed_marker(self, slave: pysoem.CdefSlave, homed: bool) -> None:
+        # The drive rejects 607Dh writes while the servo is enabled.
         upper = LIMIT_HOMED_MARKER if homed else INT32_MAX
         slave.sdo_write(IDX_SOFTWARE_LIMIT, 2, struct.pack("<i", upper))
-        self._homed = homed
+        self._marker_homed = homed
+
+    def _sync_homed_marker(self) -> None:
+        if self._homed != self._marker_homed:
+            self._write_homed_marker(self._require_slave(), self._homed)
+
+    def _wait_servo_off(self, timeout: float = DEFAULT_TIMEOUT_S) -> None:
+        self._wait(
+            lambda s: not s.is_enabled or s.is_fault,
+            timeout,
+            "servo off",
+            allow_fault=True,
+        )
 
     @staticmethod
     def _write_pdo_map(
@@ -595,11 +634,12 @@ class ERMEDrive:
         condition: Callable[[DriveStatus], bool],
         timeout: float,
         what: str,
+        allow_fault: bool = False,
     ) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             status = self.status
-            if status.is_fault:
+            if status.is_fault and not allow_fault:
                 raise DriveError(
                     f"Drive fault while waiting for {what} "
                     f"(error 0x{status.error_code:04X})"
