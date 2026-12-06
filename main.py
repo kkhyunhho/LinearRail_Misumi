@@ -43,6 +43,8 @@ DEFAULT_HOMING_FAST_MM_S = 10.0
 DEFAULT_HOMING_SLOW_MM_S = 2.0
 # Home is the home switch edge; park slightly away so the sensor stays off.
 DEFAULT_HOME_PARK_MM = 1.0
+STROKE_MM = 1560.0
+HOMING_SLOW_PHASE_S = 30.0
 
 
 def _to_units(mm: float) -> int:
@@ -147,11 +149,17 @@ def _cmd_move(args: argparse.Namespace) -> None:
 def _cmd_home(args: argparse.Namespace) -> None:
     with _open(args) as drive:
         drive.enable()
+        # Worst case: the whole stroke at the fast speed, then the slow search.
+        timeout = (
+            _move_timeout_s(STROKE_MM, args.fast, args.accel)
+            + HOMING_SLOW_PHASE_S
+        )
         drive.home(
             args.method,
             _to_units(args.fast),
             _to_units(args.slow),
             _to_units(args.accel),
+            timeout=timeout,
         )
         print(f"Homing done at {_to_mm(drive.status.position):.3f} mm")
         if args.park > 0:
