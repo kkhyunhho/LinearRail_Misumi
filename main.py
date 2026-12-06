@@ -26,8 +26,8 @@ UNITS_PER_MM = 1000
 SOFT_LIMIT_MIN_MM = 0.0
 SOFT_LIMIT_MAX_MM = 1500.0
 
-# The drive's own software limit (607Dh) rejected in-range targets, so it is
-# always reset to the full range. Values persist in drive RAM until power off.
+# The drive's own software limit (607Dh) is untested, so it is always reset to
+# the full range. Values persist in drive RAM until power off.
 INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
 DRIVE_LIMITS_DISABLED = (INT32_MIN, INT32_MAX)

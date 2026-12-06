@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import pysoem
 
 CYCLE_TIME_S = 0.002
+SETPOINT_SETTLE_CYCLES = 5
 STATE_TIMEOUT_US = 2_000_000
 DEFAULT_TIMEOUT_S = 5.0
 POLL_INTERVAL_S = 0.005
@@ -356,8 +357,11 @@ class ERMEDrive:
             DEFAULT_TIMEOUT_S,
             "set-point acknowledge cleared",
         )
+        # The drive latches 607Ah from an earlier frame than the bit 4 edge,
+        # so the new target must be on the bus for a few cycles first.
         with self._lock:
             self._target_position = position
+        time.sleep(CYCLE_TIME_S * SETPOINT_SETTLE_CYCLES)
         self._set_controlword(base | CW_BIT_NEW_SETPOINT)
         self._wait(
             lambda s: bool(s.statusword & SW_BIT_SETPOINT_ACK),

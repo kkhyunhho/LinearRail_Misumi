@@ -29,6 +29,8 @@ override them with `--ifname` / `--slave`.
 - Sensors on CN1: DI2 POT (N.C), DI3 NOT (N.C), DI4 HOME (N.O). Home switch is next to the reverse limit.
 - Encoder is incremental: home again after every drive power cycle. Move targets
   are checked on the PC side (0 to 1500 mm, provisional), which is only meaningful after homing.
-- The drive's own software limit (607Dh) rejected in-range targets (it kept the old target),
-  so it is reset to the full range on every connect. Hardware limits (POT/NOT) stay active.
+- The drive's own software limit (607Dh) is reset to the full range on every connect; range
+  checks are done on the PC side. Hardware limits (POT/NOT) stay active.
+- The drive latches the target (607Ah) from a frame before the new-setpoint edge (6040h bit 4),
+  so the target is sent a few cycles before bit 4 is raised.
 - Reference manual: `E-RME.pdf` (chapter 5 CiA 402, chapter 6 EtherCAT).
