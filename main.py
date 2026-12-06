@@ -40,8 +40,6 @@ MOVE_TIMEOUT_MARGIN_S = 5.0
 HOMING_METHOD_HOME_SWITCH_NEGATIVE = 21
 DEFAULT_HOMING_FAST_MM_S = 10.0
 DEFAULT_HOMING_SLOW_MM_S = 2.0
-# Home is the home switch edge; park slightly away so the sensor stays off.
-DEFAULT_HOME_PARK_MM = 1.0
 STROKE_MM = 1560.0
 HOMING_SLOW_PHASE_S = 30.0
 
@@ -175,9 +173,6 @@ def _cmd_home(args: argparse.Namespace) -> None:
             timeout=timeout,
         )
         print(f"Homing done at {_to_mm(drive.status.position):.3f} mm")
-        if args.park > 0:
-            _move(drive, args.park, args.fast, args.accel)
-            print(f"Parked at {_to_mm(drive.status.position):.3f} mm")
 
 
 def _cmd_reset(args: argparse.Namespace) -> None:
@@ -246,12 +241,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     home.add_argument(
         "--accel", type=float, default=DEFAULT_ACCEL_MM_S2, help="mm/s^2"
-    )
-    home.add_argument(
-        "--park",
-        type=float,
-        default=DEFAULT_HOME_PARK_MM,
-        help="move here after homing in mm (0 to stay at home)",
     )
     home.set_defaults(func=_cmd_home)
 
