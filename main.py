@@ -6,6 +6,7 @@ positive from home.
 """
 
 import argparse
+import logging
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -136,6 +137,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "-v", "--verbose", action="store_true", help="trace drive status"
+        )
         p.add_argument("--ifname", help="adapter name (default: config.yaml)")
         p.add_argument(
             "--slave", type=int, help="bus position (default: config.yaml)"
@@ -186,6 +190,11 @@ def main() -> int:
         Process exit code.
     """
     args = _build_parser().parse_args()
+    if getattr(args, "verbose", False):
+        logging.basicConfig(
+            level=logging.DEBUG,
+            format="%(relativeCreated)8.0f ms  %(message)s",
+        )
     try:
         args.func(args)
     except DriveError as exc:

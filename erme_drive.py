@@ -4,6 +4,7 @@ The drive runs in Free Run mode, so Profile Position (PP) and Homing (HM)
 are used. No distributed clock synchronization is required.
 """
 
+import logging
 import struct
 import threading
 import time
@@ -46,6 +47,8 @@ IDX_TXPDO_ASSIGN = 0x1C13
 
 MODE_PROFILE_POSITION = 1
 MODE_HOMING = 6
+HOMING_METHODS_WITHOUT_MOTION = (35, 37)
+HOMING_START_TIMEOUT_S = 1.0
 
 CW_SHUTDOWN = 0x0006
 CW_SWITCH_ON = 0x0007
@@ -54,7 +57,6 @@ CW_DISABLE_VOLTAGE = 0x0000
 CW_FAULT_RESET = 0x0080
 CW_BIT_NEW_SETPOINT = 1 << 4
 CW_BIT_CHANGE_IMMEDIATELY = 1 << 5
-CW_BIT_RELATIVE = 1 << 6
 CW_BIT_HALT = 1 << 8
 
 SW_STATE_MASK = 0x006F
@@ -73,6 +75,11 @@ SW_BIT_HOMING_ERROR = 1 << 13
 DI_BIT_NEGATIVE_LIMIT = 1 << 0
 DI_BIT_POSITIVE_LIMIT = 1 << 1
 DI_BIT_HOME_SWITCH = 1 << 2
+DI_TRACE_MASK = (
+    DI_BIT_NEGATIVE_LIMIT | DI_BIT_POSITIVE_LIMIT | DI_BIT_HOME_SWITCH
+)
+
+logger = logging.getLogger(__name__)
 
 # RxPDO layout: controlword (u16), target position (i32), mode (i8)
 RXPDO_ENTRIES = (
@@ -310,15 +317,13 @@ class ERMEDrive:
     def move_to(
         self,
         position: int,
-        relative: bool = False,
         wait: bool = True,
         timeout: float = 30.0,
     ) -> None:
-        """Moves to a target position in Profile Position mode.
+        """Moves to an absolute position in Profile Position mode.
 
         Args:
-            position: Target position in user units.
-            relative: Interpret ``position`` relative to the current target.
+            position: Absolute target position in user units.
             wait: Block until the target is reached.
             timeout: Maximum time to wait for the move, in seconds.
 
@@ -328,12 +333,14 @@ class ERMEDrive:
         self._require_enabled()
         self._set_mode(MODE_PROFILE_POSITION)
         base = CW_ENABLE_OPERATION | CW_BIT_CHANGE_IMMEDIATELY
-        if relative:
-            base |= CW_BIT_RELATIVE
+        self._set_controlword(base)
+        self._wait(
+            lambda s: not s.statusword & SW_BIT_SETPOINT_ACK,
+            DEFAULT_TIMEOUT_S,
+            "set-point acknowledge cleared",
+        )
         with self._lock:
             self._target_position = position
-            self._controlword = base
-        time.sleep(CYCLE_TIME_S * 3)
         self._set_controlword(base | CW_BIT_NEW_SETPOINT)
         self._wait(
             lambda s: bool(s.statusword & SW_BIT_SETPOINT_ACK),
@@ -342,25 +349,27 @@ class ERMEDrive:
         )
         self._set_controlword(base)
         if wait:
-            self.wait_target_reached(timeout)
+            self.wait_target_reached(position, timeout)
 
-    def wait_target_reached(self, timeout: float = 30.0) -> None:
-        """Blocks until statusword bit 10 (target reached) is set.
+    def wait_target_reached(self, target: int, timeout: float = 30.0) -> None:
+        """Blocks until the drive reports target reached at ``target``.
 
         Args:
+            target: Expected absolute position in user units.
             timeout: Maximum time to wait, in seconds.
 
         Raises:
             DriveError: On timeout, fault or following error.
         """
-        time.sleep(CYCLE_TIME_S * 5)
+        window = self._read_u32(IDX_POSITION_WINDOW)
 
         def reached(s: DriveStatus) -> bool:
             if s.statusword & SW_BIT_FOLLOWING_ERROR:
                 raise DriveError("Following error")
-            return bool(s.statusword & SW_BIT_TARGET_REACHED)
+            in_window = abs(s.position - target) <= window
+            return in_window and bool(s.statusword & SW_BIT_TARGET_REACHED)
 
-        self._wait(reached, timeout, "target reached")
+        self._wait(reached, timeout, f"target {target} reached")
 
     def halt(self) -> None:
         """Decelerates to a stop using controlword bit 8 (Halt)."""
@@ -399,8 +408,19 @@ class ERMEDrive:
         slave.sdo_write(IDX_HOME_OFFSET, 0, struct.pack("<i", offset))
         self._set_mode(MODE_HOMING)
         self._set_controlword(CW_ENABLE_OPERATION)
-        time.sleep(CYCLE_TIME_S * 3)
         self._set_controlword(CW_ENABLE_OPERATION | CW_BIT_NEW_SETPOINT)
+
+        if method not in HOMING_METHODS_WITHOUT_MOTION:
+            mask = SW_BIT_HOMING_ATTAINED | SW_BIT_TARGET_REACHED
+            try:
+                self._wait(
+                    lambda s: (s.statusword & mask) != mask,
+                    HOMING_START_TIMEOUT_S,
+                    "homing to start",
+                )
+            except DriveError:
+                self._set_controlword(CW_ENABLE_OPERATION)
+                raise
 
         def homed(s: DriveStatus) -> bool:
             if s.statusword & SW_BIT_HOMING_ERROR:
@@ -494,15 +514,32 @@ class ERMEDrive:
     def _cycle(self) -> None:
         slave = self._require_slave()
         next_time = time.perf_counter()
+        last_trace: tuple[int, ...] = ()
         while not self._stop_event.is_set():
             self._write_outputs()
             self._master.send_processdata()
             self._master.receive_processdata(int(CYCLE_TIME_S * 1e6))
             raw = bytes(slave.input)
             if len(raw) >= struct.calcsize(TXPDO_FORMAT):
-                values = struct.unpack_from(TXPDO_FORMAT, raw)
+                status = DriveStatus(*struct.unpack_from(TXPDO_FORMAT, raw))
                 with self._lock:
-                    self._status = DriveStatus(*values)
+                    self._status = status
+                    controlword = self._controlword
+                    mode = self._mode
+                trace = (
+                    controlword,
+                    mode,
+                    status.statusword,
+                    status.mode,
+                    status.digital_inputs & DI_TRACE_MASK,
+                )
+                if trace != last_trace:
+                    last_trace = trace
+                    logger.debug(
+                        "cw=0x%04X mode=%d -> sw=0x%04X mode=%d di=0x%X pos=%d",
+                        *trace,
+                        status.position,
+                    )
             next_time += CYCLE_TIME_S
             delay = next_time - time.perf_counter()
             if delay > 0:
