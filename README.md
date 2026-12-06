@@ -21,6 +21,45 @@ python main.py reset         # clear fault
 The adapter name and slave position are read from `config.yaml`;
 override them with `--ifname` / `--slave`.
 
+One-shot commands turn the servo **off** when they finish, so the rail is free between them.
+
+## Server (holds position)
+A robot arm rides on the rail, so the rail must not be pushed by its reaction forces.
+`serve` keeps the servo **on** and holds position between commands:
+
+```bash
+python main.py serve         # http://127.0.0.1:8000 (host/port in config.yaml), Ctrl+C to stop
+```
+
+| Method | Path | Body (JSON) | Notes |
+|---|---|---|---|
+| GET | `/status` | | `homed`, `enabled`, `moving`, `fault`, `position_mm`, `position_error_mm`, sensors, `last_error` |
+| POST | `/enable` | | servo on, hold current position |
+| POST | `/disable` | | servo off: **the rail becomes free** |
+| POST | `/home` | `method`, `fast`, `slow`, `accel`, `wait` | servo stays on afterwards |
+| POST | `/move` | `position` (required), `velocity`, `accel`, `relative`, `no_limit`, `wait` | servo stays on afterwards |
+| POST | `/stop` | | decelerate and hold; a waiting move/home returns an error |
+| POST | `/reset` | | clear a drive fault (servo is off afterwards) |
+
+`wait` defaults to `true` (respond when the motion ends). With `"wait": false` the motion runs
+in the background; poll `/status` (`moving`, `last_error`). A second motion while one is running
+returns **409**. Example:
+
+```bash
+curl -X POST http://127.0.0.1:8000/move -H "Content-Type: application/json" -d "{\"position\": 100}"
+```
+
+Safety with the robot arm:
+- The linear motor has **no brake**. The rail is free whenever the servo is off: server stopped,
+  `/disable`, drive fault, power loss, or EtherCAT link loss. Only move the arm while `/status`
+  reports `enabled: true`, `fault: false`, `moving: false`.
+- Do not move the arm and the rail at the same time. While the arm shakes the rail, the drive may
+  not report "target reached" (0.02 mm window), so a new rail move can wait and time out.
+- `position_error_mm` shows how far the arm pushes the rail away from its target. Check it during
+  arm motion; if it is too large, tune the drive gains. Following errors above 10 mm fault the drive.
+- Holding force is limited by the actuator (rated 203 N, peak 812 N, horizontal payload up to 50 kg).
+- The server has no authentication. Keep `host: 127.0.0.1` unless the network is trusted.
+
 ## Notes
 - Drive runs in **Free Run** mode; Profile Position (PP, mode 1) and Homing (HM, mode 6) are used.
 - PDO mapping (set at startup): RxPDO 1600h = 6040h, 607Ah, 6060h / TxPDO 1A00h = 603Fh, 6041h, 6061h, 6064h, 606Ch, 60FDh.

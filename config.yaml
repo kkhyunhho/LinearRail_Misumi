@@ -2,3 +2,9 @@
 ethercat:
   ifname: '\Device\NPF_{58F50191-F2B3-4264-BCC8-FA65FACB4E37}'  # Intel I219-V
   slave: 0
+
+# HTTP server for `python main.py serve`. 127.0.0.1 = this PC only.
+# There is no authentication: bind to a LAN address only on a trusted network.
+server:
+  host: 127.0.0.1
+  port: 8000

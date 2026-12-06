@@ -50,6 +50,8 @@ MODE_PROFILE_POSITION = 1
 MODE_HOMING = 6
 HOMING_METHODS_WITHOUT_MOTION = (35, 37)
 HOMING_START_TIMEOUT_S = 1.0
+# Actual velocity (user units/s) below which a halted axis counts as stopped.
+STOP_VELOCITY_THRESHOLD = 100
 
 INT32_SIZE = 4
 INT32_MIN = -(2**31)
@@ -199,6 +201,8 @@ class ERMEDrive:
         self._target_position = 0
         self._mode = MODE_PROFILE_POSITION
         self._status = DriveStatus()
+        self._halt = False
+        self._cancel = threading.Event()
 
     def __enter__(self) -> "ERMEDrive":
         self.connect()
@@ -217,6 +221,12 @@ class ERMEDrive:
     def is_homed(self) -> bool:
         """Whether homing succeeded since the drive was last powered on."""
         return self._homed
+
+    @property
+    def target_position(self) -> int:
+        """The position target currently sent to the drive (user units)."""
+        with self._lock:
+            return self._target_position
 
     def connect(self) -> None:
         """Opens the adapter, maps PDOs and brings the bus to OP state.
@@ -371,13 +381,20 @@ class ERMEDrive:
             DriveError: If the drive is not enabled or the move fails.
         """
         self._require_enabled()
+        self._cancel.clear()
         self._set_mode(MODE_PROFILE_POSITION)
+        self._send_setpoint(position, cancellable=True)
+        if wait:
+            self.wait_target_reached(position, timeout)
+
+    def _send_setpoint(self, position: int, cancellable: bool) -> None:
         base = CW_ENABLE_OPERATION | CW_BIT_CHANGE_IMMEDIATELY
         self._set_controlword(base)
         self._wait(
             lambda s: not s.statusword & SW_BIT_SETPOINT_ACK,
             DEFAULT_TIMEOUT_S,
             "set-point acknowledge cleared",
+            cancellable=cancellable,
         )
         # A set-point sent while a motion is still running (e.g. the servo
         # settling right after enable) is acknowledged but ignored by the
@@ -386,6 +403,7 @@ class ERMEDrive:
             lambda s: bool(s.statusword & SW_BIT_TARGET_REACHED),
             DEFAULT_TIMEOUT_S,
             "drive idle before new set-point",
+            cancellable=cancellable,
         )
         # Precaution: put the target on the bus before the bit 4 edge.
         with self._lock:
@@ -396,10 +414,9 @@ class ERMEDrive:
             lambda s: bool(s.statusword & SW_BIT_SETPOINT_ACK),
             DEFAULT_TIMEOUT_S,
             "set-point acknowledge",
+            cancellable=cancellable,
         )
         self._set_controlword(base)
-        if wait:
-            self.wait_target_reached(position, timeout)
 
     def wait_target_reached(self, target: int, timeout: float = 30.0) -> None:
         """Blocks until the drive reports target reached at ``target``.
@@ -419,12 +436,40 @@ class ERMEDrive:
             in_window = abs(s.position - target) <= window
             return in_window and bool(s.statusword & SW_BIT_TARGET_REACHED)
 
-        self._wait(reached, timeout, f"target {target} reached")
+        self._wait(
+            reached, timeout, f"target {target} reached", cancellable=True
+        )
 
-    def halt(self) -> None:
-        """Decelerates to a stop using controlword bit 8 (Halt)."""
+    def stop(self, timeout: float = DEFAULT_TIMEOUT_S) -> None:
+        """Decelerates to a stop and holds the stopped position.
+
+        Any move or homing waiting in another thread fails with
+        :class:`DriveError`. Controlword bit 8 (Halt) stops the axis with
+        the profile deceleration; the stopped position then becomes the new
+        target so that releasing Halt does not resume the old motion.
+
+        Args:
+            timeout: Maximum time to wait for the axis to stop, in seconds.
+
+        Raises:
+            DriveError: If the drive is not enabled or does not stop.
+        """
+        self._require_enabled()
+        self._cancel.set()
         with self._lock:
-            self._controlword |= CW_BIT_HALT
+            self._halt = True
+        try:
+            self._wait(
+                lambda s: abs(s.velocity) <= STOP_VELOCITY_THRESHOLD,
+                timeout,
+                "axis to stop",
+            )
+            time.sleep(CYCLE_TIME_S * SETPOINT_SETTLE_CYCLES)
+            self._set_mode(MODE_PROFILE_POSITION)
+            self._send_setpoint(self.status.position, cancellable=False)
+        finally:
+            with self._lock:
+                self._halt = False
 
     def home(
         self,
@@ -449,9 +494,8 @@ class ERMEDrive:
         Raises:
             DriveError: If the drive is not enabled or homing fails.
         """
-        if self._marker_homed:
-            raise DriveError("Call invalidate_home() before enable() to home")
         self._require_enabled()
+        self._cancel.clear()
         slave = self._require_slave()
         self._homed = False
         slave.sdo_write(IDX_HOMING_METHOD, 0, struct.pack("<b", method))
@@ -470,6 +514,7 @@ class ERMEDrive:
                     lambda s: (s.statusword & mask) != mask,
                     HOMING_START_TIMEOUT_S,
                     "homing to start",
+                    cancellable=True,
                 )
             except DriveError:
                 self._set_controlword(CW_ENABLE_OPERATION)
@@ -482,7 +527,7 @@ class ERMEDrive:
             return (s.statusword & mask) == mask
 
         try:
-            self._wait(homed, timeout, "homing attained")
+            self._wait(homed, timeout, "homing attained", cancellable=True)
         finally:
             self._set_controlword(CW_ENABLE_OPERATION)
         # Stored in the drive when the servo turns off (disable/close).
@@ -611,9 +656,12 @@ class ERMEDrive:
     def _write_outputs(self) -> None:
         slave = self._require_slave()
         with self._lock:
+            controlword = self._controlword
+            if self._halt:
+                controlword |= CW_BIT_HALT
             data = struct.pack(
                 RXPDO_FORMAT,
-                self._controlword,
+                controlword,
                 self._target_position,
                 self._mode,
             )
@@ -635,9 +683,12 @@ class ERMEDrive:
         timeout: float,
         what: str,
         allow_fault: bool = False,
+        cancellable: bool = False,
     ) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if cancellable and self._cancel.is_set():
+                raise DriveError(f"Stopped while waiting for {what}")
             status = self.status
             if status.is_fault and not allow_fault:
                 raise DriveError(

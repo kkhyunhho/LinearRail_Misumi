@@ -1,92 +1,38 @@
 """Command line interface for controlling the E-RME linear rail.
 
-All positions are in millimetres relative to the home position. The home
-switch sits next to the reverse limit switch, so the usable range is
-positive from home.
+One-shot commands (info, home, move, reset) turn the servo off when they
+finish, so the rail is free between commands. Use ``serve`` to keep the
+servo on and hold position while other programs send commands over HTTP.
 """
 
 import argparse
 import logging
 import sys
-from collections.abc import Generator
-from contextlib import contextmanager
-from pathlib import Path
 
-import yaml
-
-from erme_drive import DriveError, ERMEDrive, list_adapters
-
-CONFIG_PATH = Path(__file__).with_name("config.yaml")
-
-# E-RBM12-M-1560: 1 um magnetic encoder, 1 user unit = 1 encoder count
-UNITS_PER_MM = 1000
-
-# Move targets are checked on the PC side. The forward limit switch (POT)
-# was measured at 1540.536 mm from home (2026-12-06).
-FORWARD_LIMIT_SWITCH_MM = 1540.536
-FORWARD_LIMIT_MARGIN_MM = 5.0
-SOFT_LIMIT_MIN_MM = 0.0
-SOFT_LIMIT_MAX_MM = FORWARD_LIMIT_SWITCH_MM - FORWARD_LIMIT_MARGIN_MM
-
-POSITION_WINDOW_MM = 0.02
-FOLLOWING_ERROR_MM = 10.0
-
-# Safety cap for every speed option (catalog maximum is 2000 mm/s).
-MAX_VELOCITY_MM_S = 100.0
-DEFAULT_VELOCITY_MM_S = 10.0
-DEFAULT_ACCEL_MM_S2 = 100.0
-MOVE_TIMEOUT_MARGIN_S = 5.0
-
-HOMING_METHOD_HOME_SWITCH_NEGATIVE = 21
-DEFAULT_HOMING_FAST_MM_S = 10.0
-DEFAULT_HOMING_SLOW_MM_S = 2.0
-STROKE_MM = 1560.0
-HOMING_SLOW_PHASE_S = 30.0
-
-
-def _to_units(mm: float) -> int:
-    return round(mm * UNITS_PER_MM)
-
-
-def _to_mm(units: int) -> float:
-    return units / UNITS_PER_MM
+from erme_drive import DriveError, list_adapters
+from rail import (
+    DEFAULT_ACCEL_MM_S2,
+    DEFAULT_HOMING_FAST_MM_S,
+    DEFAULT_HOMING_SLOW_MM_S,
+    DEFAULT_VELOCITY_MM_S,
+    HOMING_METHOD_HOME_SWITCH_NEGATIVE,
+    MAX_VELOCITY_MM_S,
+    LinearRail,
+    check_velocity,
+    load_config,
+)
+from server import DEFAULT_HOST, DEFAULT_PORT, serve
 
 
 def _velocity(text: str) -> float:
-    value = float(text)
-    if not 0 < value <= MAX_VELOCITY_MM_S:
-        raise argparse.ArgumentTypeError(
-            f"must be in (0, {MAX_VELOCITY_MM_S}] mm/s"
-        )
-    return value
-
-
-def _load_ethercat_config() -> tuple[str, int]:
     try:
-        with CONFIG_PATH.open(encoding="utf-8") as f:
-            config = yaml.safe_load(f) or {}
-    except FileNotFoundError as exc:
-        raise DriveError(
-            f"{CONFIG_PATH.name} not found; pass --ifname or create it"
-        ) from exc
-    ethercat = config.get("ethercat") or {}
-    ifname = ethercat.get("ifname")
-    if not ifname:
-        raise DriveError(f"ethercat.ifname is missing in {CONFIG_PATH.name}")
-    return ifname, int(ethercat.get("slave", 0))
+        return check_velocity(float(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-@contextmanager
-def _open(args: argparse.Namespace) -> Generator[ERMEDrive]:
-    ifname, slave = args.ifname, args.slave
-    if ifname is None or slave is None:
-        config_ifname, config_slave = _load_ethercat_config()
-        ifname = ifname if ifname is not None else config_ifname
-        slave = slave if slave is not None else config_slave
-    with ERMEDrive(ifname, slave) as drive:
-        drive.set_position_window(_to_units(POSITION_WINDOW_MM))
-        drive.set_following_error_window(_to_units(FOLLOWING_ERROR_MM))
-        yield drive
+def _rail(args: argparse.Namespace) -> LinearRail:
+    return LinearRail.from_config(args.ifname, args.slave)
 
 
 def _cmd_adapters(_args: argparse.Namespace) -> None:
@@ -95,90 +41,47 @@ def _cmd_adapters(_args: argparse.Namespace) -> None:
 
 
 def _cmd_info(args: argparse.Namespace) -> None:
-    with _open(args) as drive:
-        status = drive.status
-        print(f"statusword    : 0x{status.statusword:04X}")
-        print(f"error code    : 0x{status.error_code:04X}")
-        print(f"mode          : {status.mode}")
-        print(f"homed         : {'yes' if drive.is_homed else 'NO'}")
-        print(f"position      : {_to_mm(status.position):.3f} mm")
-        print(f"velocity      : {_to_mm(status.velocity):.3f} mm/s")
-        print(f"reverse limit : {'ON' if status.negative_limit else 'off'}")
-        print(f"forward limit : {'ON' if status.positive_limit else 'off'}")
-        print(f"home switch   : {'ON' if status.home_switch else 'off'}")
-
-
-def _move_timeout_s(
-    distance_mm: float, velocity_mm_s: float, accel_mm_s2: float
-) -> float:
-    ramp_s = 2 * velocity_mm_s / accel_mm_s2
-    return abs(distance_mm) / velocity_mm_s + ramp_s + MOVE_TIMEOUT_MARGIN_S
-
-
-def _move(
-    drive: ERMEDrive,
-    target_mm: float,
-    velocity_mm_s: float,
-    accel_mm_s2: float,
-    check_limits: bool = True,
-) -> None:
-    in_range = SOFT_LIMIT_MIN_MM <= target_mm <= SOFT_LIMIT_MAX_MM
-    if check_limits and not in_range:
-        raise DriveError(
-            f"Target {target_mm:.3f} mm is outside the software limits "
-            f"[{SOFT_LIMIT_MIN_MM}, {SOFT_LIMIT_MAX_MM}] mm"
-        )
-    accel = _to_units(accel_mm_s2)
-    drive.set_profile(_to_units(velocity_mm_s), accel, accel)
-    distance_mm = target_mm - _to_mm(drive.status.position)
-    timeout = _move_timeout_s(distance_mm, velocity_mm_s, accel_mm_s2)
-    drive.move_to(_to_units(target_mm), timeout=timeout)
+    with _rail(args) as rail:
+        s = rail.status()
+        print(f"statusword    : 0x{s.statusword:04X}")
+        print(f"error code    : 0x{s.error_code:04X}")
+        print(f"homed         : {'yes' if s.homed else 'NO'}")
+        print(f"position      : {s.position_mm:.3f} mm")
+        print(f"velocity      : {s.velocity_mm_s:.3f} mm/s")
+        print(f"reverse limit : {'ON' if s.reverse_limit else 'off'}")
+        print(f"forward limit : {'ON' if s.forward_limit else 'off'}")
+        print(f"home switch   : {'ON' if s.home_switch else 'off'}")
 
 
 def _cmd_move(args: argparse.Namespace) -> None:
-    with _open(args) as drive:
-        if not drive.is_homed and not args.no_limit:
-            raise DriveError(
-                "Not homed since the drive was powered on; run 'home' first "
-                "(or pass --no-limit to move without position checks)"
-            )
-        target_mm = args.position
-        if args.relative:
-            target_mm += _to_mm(drive.status.position)
-        drive.enable()
-        _move(
-            drive,
-            target_mm,
+    with _rail(args) as rail:
+        rail.move(
+            args.position,
             args.velocity,
             args.accel,
+            relative=args.relative,
             check_limits=not args.no_limit,
         )
-        print(f"Reached {_to_mm(drive.status.position):.3f} mm")
+        print(f"Reached {rail.status().position_mm:.3f} mm")
 
 
 def _cmd_home(args: argparse.Namespace) -> None:
-    with _open(args) as drive:
-        drive.invalidate_home()
-        drive.enable()
-        # Worst case: the whole stroke at the fast speed, then the slow search.
-        timeout = (
-            _move_timeout_s(STROKE_MM, args.fast, args.accel)
-            + HOMING_SLOW_PHASE_S
-        )
-        drive.home(
-            args.method,
-            _to_units(args.fast),
-            _to_units(args.slow),
-            _to_units(args.accel),
-            timeout=timeout,
-        )
-        print(f"Homing done at {_to_mm(drive.status.position):.3f} mm")
+    with _rail(args) as rail:
+        rail.home(args.method, args.fast, args.slow, args.accel)
+        print(f"Homing done at {rail.status().position_mm:.3f} mm")
 
 
 def _cmd_reset(args: argparse.Namespace) -> None:
-    with _open(args) as drive:
-        drive.fault_reset()
+    with _rail(args) as rail:
+        rail.reset()
         print("Fault cleared")
+
+
+def _cmd_serve(args: argparse.Namespace) -> None:
+    server_config = load_config().get("server") or {}
+    host = args.host or server_config.get("host", DEFAULT_HOST)
+    port = args.port or int(server_config.get("port", DEFAULT_PORT))
+    serve(_rail(args), host, port)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -247,6 +150,14 @@ def _build_parser() -> argparse.ArgumentParser:
     reset = sub.add_parser("reset", help="clear drive fault")
     add_common(reset)
     reset.set_defaults(func=_cmd_reset)
+
+    serve_cmd = sub.add_parser(
+        "serve", help="keep the servo on and accept HTTP commands"
+    )
+    add_common(serve_cmd)
+    serve_cmd.add_argument("--host", help="bind address (default: config)")
+    serve_cmd.add_argument("--port", type=int, help="port (default: config)")
+    serve_cmd.set_defaults(func=_cmd_serve)
     return parser
 
 
@@ -257,14 +168,14 @@ def main() -> int:
         Process exit code.
     """
     args = _build_parser().parse_args()
-    if getattr(args, "verbose", False):
-        logging.basicConfig(
-            level=logging.DEBUG,
-            format="%(relativeCreated)8.0f ms  %(message)s",
-        )
+    verbose = getattr(args, "verbose", False)
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(relativeCreated)8.0f ms  %(message)s",
+    )
     try:
         args.func(args)
-    except DriveError as exc:
+    except (DriveError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0
