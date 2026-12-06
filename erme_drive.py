@@ -171,11 +171,28 @@ class ERMEDrive:
     Args:
         ifname: Network adapter name (see :func:`list_adapters`).
         slave_position: Position of the drive on the EtherCAT bus.
+        software_limits: Optional ``(minimum, maximum)`` position limits
+            in user units (607Dh). The drive only accepts them in PRE_OP,
+            so they are written during connect. With an incremental
+            encoder they take effect after homing.
+
+    Raises:
+        ValueError: If ``software_limits`` minimum is not below maximum.
     """
 
-    def __init__(self, ifname: str, slave_position: int = 0) -> None:
+    def __init__(
+        self,
+        ifname: str,
+        slave_position: int = 0,
+        software_limits: tuple[int, int] | None = None,
+    ) -> None:
+        if software_limits is not None and (
+            software_limits[0] >= software_limits[1]
+        ):
+            raise ValueError("software limit minimum must be below maximum")
         self._ifname = ifname
         self._slave_position = slave_position
+        self._software_limits = software_limits
         self._master = pysoem.Master()
         self._slave: pysoem.CdefSlave | None = None
         self._lock = threading.Lock()
@@ -436,24 +453,6 @@ class ERMEDrive:
             self._target_position = self._status.position
         self._set_mode(MODE_PROFILE_POSITION)
 
-    def set_software_limits(self, minimum: int, maximum: int) -> None:
-        """Sets the software position limits (607Dh).
-
-        Must be called before the drive is enabled.
-
-        Args:
-            minimum: Negative-side limit in user units.
-            maximum: Positive-side limit in user units.
-
-        Raises:
-            ValueError: If ``minimum`` is not less than ``maximum``.
-        """
-        if minimum >= maximum:
-            raise ValueError("minimum must be less than maximum")
-        slave = self._require_slave()
-        slave.sdo_write(IDX_SOFTWARE_LIMIT, 1, struct.pack("<i", minimum))
-        slave.sdo_write(IDX_SOFTWARE_LIMIT, 2, struct.pack("<i", maximum))
-
     def set_position_window(self, window: int) -> None:
         """Sets the target-reached position window (6067h).
 
@@ -490,6 +489,10 @@ class ERMEDrive:
         self._write_pdo_map(slave, IDX_TXPDO1_MAP, TXPDO_ENTRIES)
         self._write_pdo_assign(slave, IDX_RXPDO_ASSIGN, IDX_RXPDO1_MAP)
         self._write_pdo_assign(slave, IDX_TXPDO_ASSIGN, IDX_TXPDO1_MAP)
+        if self._software_limits is not None:
+            minimum, maximum = self._software_limits
+            slave.sdo_write(IDX_SOFTWARE_LIMIT, 1, struct.pack("<i", minimum))
+            slave.sdo_write(IDX_SOFTWARE_LIMIT, 2, struct.pack("<i", maximum))
 
     @staticmethod
     def _write_pdo_map(

@@ -66,7 +66,8 @@ def _open(args: argparse.Namespace) -> Generator[ERMEDrive]:
         config_ifname, config_slave = _load_ethercat_config()
         ifname = ifname if ifname is not None else config_ifname
         slave = slave if slave is not None else config_slave
-    with ERMEDrive(ifname, slave) as drive:
+    limits = (_to_units(SOFT_LIMIT_MIN_MM), _to_units(SOFT_LIMIT_MAX_MM))
+    with ERMEDrive(ifname, slave, software_limits=limits) as drive:
         drive.set_position_window(_to_units(POSITION_WINDOW_MM))
         drive.set_following_error_window(_to_units(FOLLOWING_ERROR_MM))
         yield drive
@@ -100,9 +101,6 @@ def _cmd_move(args: argparse.Namespace) -> None:
                 f"Target {target_mm:.3f} mm is outside the software limits "
                 f"[{SOFT_LIMIT_MIN_MM}, {SOFT_LIMIT_MAX_MM}] mm"
             )
-        drive.set_software_limits(
-            _to_units(SOFT_LIMIT_MIN_MM), _to_units(SOFT_LIMIT_MAX_MM)
-        )
         accel = _to_units(args.accel)
         drive.set_profile(_to_units(args.velocity), accel, accel)
         drive.enable()
