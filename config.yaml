@@ -1,0 +1,4 @@
+# EtherCAT master settings. Find adapter names with: python main.py adapters
+ethercat:
+  ifname: '\Device\NPF_{58F50191-F2B3-4264-BCC8-FA65FACB4E37}'  # Intel I219-V
+  slave: 0

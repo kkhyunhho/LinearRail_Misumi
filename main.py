@@ -9,8 +9,13 @@ import argparse
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
+
+import yaml
 
 from erme_drive import DriveError, ERMEDrive, list_adapters
+
+CONFIG_PATH = Path(__file__).with_name("config.yaml")
 
 # E-RBM12-M-1560: 1 um magnetic encoder, 1 user unit = 1 encoder count
 UNITS_PER_MM = 1000
@@ -38,9 +43,29 @@ def _to_mm(units: int) -> float:
     return units / UNITS_PER_MM
 
 
+def _load_ethercat_config() -> tuple[str, int]:
+    try:
+        with CONFIG_PATH.open(encoding="utf-8") as f:
+            config = yaml.safe_load(f) or {}
+    except FileNotFoundError as exc:
+        raise DriveError(
+            f"{CONFIG_PATH.name} not found; pass --ifname or create it"
+        ) from exc
+    ethercat = config.get("ethercat") or {}
+    ifname = ethercat.get("ifname")
+    if not ifname:
+        raise DriveError(f"ethercat.ifname is missing in {CONFIG_PATH.name}")
+    return ifname, int(ethercat.get("slave", 0))
+
+
 @contextmanager
 def _open(args: argparse.Namespace) -> Generator[ERMEDrive]:
-    with ERMEDrive(args.ifname, args.slave) as drive:
+    ifname, slave = args.ifname, args.slave
+    if ifname is None or slave is None:
+        config_ifname, config_slave = _load_ethercat_config()
+        ifname = ifname if ifname is not None else config_ifname
+        slave = slave if slave is not None else config_slave
+    with ERMEDrive(ifname, slave) as drive:
         drive.set_position_window(_to_units(POSITION_WINDOW_MM))
         drive.set_following_error_window(_to_units(FOLLOWING_ERROR_MM))
         yield drive
@@ -111,8 +136,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     def add_common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("ifname", help="adapter name from 'adapters'")
-        p.add_argument("--slave", type=int, default=0, help="bus position")
+        p.add_argument("--ifname", help="adapter name (default: config.yaml)")
+        p.add_argument(
+            "--slave", type=int, help="bus position (default: config.yaml)"
+        )
 
     info = sub.add_parser("info", help="read drive status and sensors")
     add_common(info)

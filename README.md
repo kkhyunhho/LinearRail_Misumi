@@ -11,11 +11,11 @@ using [pysoem](https://github.com/bnjmnp/pysoem) (SOEM EtherCAT master).
 ## Usage
 ```bash
 python main.py adapters                      # find the adapter name (\Device\NPF_{...})
-python main.py info  "<ifname>"              # status, position (mm), limit/home sensors
-python main.py home  "<ifname>"              # method 21: home switch, reverse direction
-python main.py move  "<ifname>" 100          # absolute move to 100 mm
-python main.py move  "<ifname>" -5 --relative --velocity 5
-python main.py reset "<ifname>"              # clear fault
+python main.py info               # status, position (mm), limit/home sensors
+python main.py home               # method 21: home switch, reverse direction
+python main.py move  100          # absolute move to 100 mm
+python main.py move  -5 --relative --velocity 5
+python main.py reset              # clear fault
 ```
 
 ## Notes
