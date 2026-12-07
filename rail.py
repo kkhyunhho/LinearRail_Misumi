@@ -314,9 +314,9 @@ class LinearRail:
 
         Raises:
             RailBusyError: If a motion is running.
-            ValueError: If the speed or acceleration is out of range.
-            DriveError: If not homed, the target is out of range, or the
-                move fails or is stopped.
+            ValueError: If the target, speed or acceleration is out of
+                range.
+            DriveError: If not homed, or the move fails or is stopped.
         """
         check_velocity(velocity_mm_s)
         _check_accel(accel_mm_s2)
@@ -325,16 +325,22 @@ class LinearRail:
                 raise DriveError(
                     "Not homed since the drive was powered on; home first"
                 )
-            self.enable()
             target_mm = position_mm
             if relative:
-                target_mm += to_mm(self._drive.target_position)
+                status = self._drive.status
+                base = (
+                    self._drive.target_position
+                    if status.is_enabled
+                    else status.position
+                )
+                target_mm += to_mm(base)
             in_range = SOFT_LIMIT_MIN_MM <= target_mm <= SOFT_LIMIT_MAX_MM
             if check_limits and not in_range:
-                raise DriveError(
+                raise ValueError(
                     f"Target {target_mm:.3f} mm is outside the software "
                     f"limits [{SOFT_LIMIT_MIN_MM}, {SOFT_LIMIT_MAX_MM:.3f}] mm"
                 )
+            self.enable()
             accel = to_units(accel_mm_s2)
             self._drive.set_profile(to_units(velocity_mm_s), accel, accel)
             distance_mm = target_mm - to_mm(self._drive.status.position)

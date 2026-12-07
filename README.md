@@ -55,8 +55,8 @@ Safety with the robot arm:
   reports `enabled: true`, `fault: false`, `moving: false`.
 - Do not move the arm and the rail at the same time. While the arm shakes the rail, the drive may
   not report "target reached" (0.02 mm window), so a new rail move can wait and time out.
-- `position_error_mm` shows how far the arm pushes the rail away from its target. Check it during
-  arm motion; if it is too large, tune the drive gains. Following errors above 10 mm fault the drive.
+- `position_error_mm` shows how far the arm pushes the rail away from its target (while the rail
+  is not moving; during a move it is the remaining distance). Check it during arm motion; if it is too large, tune the drive gains. Following errors above 10 mm fault the drive.
 - Holding force is limited by the actuator (rated 203 N, peak 812 N, horizontal payload up to 50 kg).
 - The server has no authentication. Keep `host: 127.0.0.1` unless the network is trusted.
 
