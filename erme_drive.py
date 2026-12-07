@@ -387,7 +387,9 @@ class ERMEDrive:
         if wait:
             self.wait_target_reached(position, timeout)
 
-    def _send_setpoint(self, position: int, cancellable: bool) -> None:
+    def _send_setpoint(
+        self, position: int, cancellable: bool, wait_idle: bool = True
+    ) -> None:
         base = CW_ENABLE_OPERATION | CW_BIT_CHANGE_IMMEDIATELY
         self._set_controlword(base)
         self._wait(
@@ -396,15 +398,16 @@ class ERMEDrive:
             "set-point acknowledge cleared",
             cancellable=cancellable,
         )
-        # A set-point sent while a motion is still running (e.g. the servo
-        # settling right after enable) is acknowledged but ignored by the
-        # drive, so wait until it reports the previous target reached.
-        self._wait(
-            lambda s: bool(s.statusword & SW_BIT_TARGET_REACHED),
-            DEFAULT_TIMEOUT_S,
-            "drive idle before new set-point",
-            cancellable=cancellable,
-        )
+        # Precaution: early moves sometimes did nothing until this wait was
+        # added. The cause was not reproduced later; set-points sent during
+        # motion are accepted (verified), so stop() skips it.
+        if wait_idle:
+            self._wait(
+                lambda s: bool(s.statusword & SW_BIT_TARGET_REACHED),
+                DEFAULT_TIMEOUT_S,
+                "drive idle before new set-point",
+                cancellable=cancellable,
+            )
         # Precaution: put the target on the bus before the bit 4 edge.
         with self._lock:
             self._target_position = position
@@ -444,9 +447,13 @@ class ERMEDrive:
         """Decelerates to a stop and holds the stopped position.
 
         Any move or homing waiting in another thread fails with
-        :class:`DriveError`. Controlword bit 8 (Halt) stops the axis with
-        the profile deceleration; the stopped position then becomes the new
-        target so that releasing Halt does not resume the old motion.
+        :class:`DriveError`. In Profile Position mode the stopping point
+        (current position plus the braking distance at the profile
+        deceleration) is sent as a change-immediately set-point, which the
+        drive accepts during motion. Halt (controlword bit 8) is not used
+        there because the drive does not acknowledge set-points while
+        halted. In other modes (homing) Halt stops the axis, the mode is
+        switched to Profile Position and Halt is released.
 
         Args:
             timeout: Maximum time to wait for the axis to stop, in seconds.
@@ -456,20 +463,31 @@ class ERMEDrive:
         """
         self._require_enabled()
         self._cancel.set()
+        if self.status.mode == MODE_PROFILE_POSITION:
+            status = self.status
+            decel = max(self._read_u32(IDX_PROFILE_DECEL), 1)
+            braking = status.velocity * abs(status.velocity) // (2 * decel)
+            self._send_setpoint(
+                status.position + braking, cancellable=False, wait_idle=False
+            )
+            self._wait_stopped(timeout)
+            return
         with self._lock:
             self._halt = True
         try:
-            self._wait(
-                lambda s: abs(s.velocity) <= STOP_VELOCITY_THRESHOLD,
-                timeout,
-                "axis to stop",
-            )
-            time.sleep(CYCLE_TIME_S * SETPOINT_SETTLE_CYCLES)
+            self._wait_stopped(timeout)
             self._set_mode(MODE_PROFILE_POSITION)
-            self._send_setpoint(self.status.position, cancellable=False)
         finally:
             with self._lock:
                 self._halt = False
+        self._send_setpoint(self.status.position, cancellable=False)
+
+    def _wait_stopped(self, timeout: float) -> None:
+        self._wait(
+            lambda s: abs(s.velocity) <= STOP_VELOCITY_THRESHOLD,
+            timeout,
+            "axis to stop",
+        )
 
     def home(
         self,

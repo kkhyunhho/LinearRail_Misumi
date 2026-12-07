@@ -75,8 +75,10 @@ Safety with the robot arm:
   (written only while the servo is off: the drive rejects 607Dh writes when enabled);
   `move` refuses to run without it (`--no-limit` skips the check). `info` shows `homed`.
 - All speed options are capped at 100 mm/s.
-- A new set-point (6040h bit 4) sent while the drive is still moving is acknowledged but
-  ignored. Right after servo-on the motor settles by ~20 um, which clears "target reached"
-  with the 0.02 mm window, so moves wait for 6041h bit 10 before sending a new set-point.
+- Set-points use "change immediately" (6040h bit 5): a new set-point sent during motion is
+  accepted and the axis changes course (verified). `stop` uses this to send the stopping point
+  instead of Halt (bit 8), because the drive does not acknowledge set-points while halted.
+- Moves still wait for 6041h bit 10 before sending a set-point. Early moves sometimes did
+  nothing without this wait; the cause could not be reproduced later.
 - Reference (local only, not in the repo): `docs/E-RME.pdf` drive manual (chapter 5 CiA 402,
   chapter 6 EtherCAT), `docs/LAMC_ECY_pg34.pdf` actuator catalog (p.34). Wiring: `docs/wiring.md`.
